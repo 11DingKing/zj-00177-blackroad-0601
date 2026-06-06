@@ -1,0 +1,488 @@
+from sqlalchemy.orm import Session
+from sqlalchemy import and_, func
+from datetime import date, timedelta, datetime
+from typing import List, Optional
+from fastapi import HTTPException
+
+from . import models, schemas
+from .models import (
+    ProjectCategory, ProjectStatus, ProcessType, ProcessStatus
+)
+
+
+def create_project(db: Session, project: schemas.ProjectCreate) -> models.Project:
+    db_project = models.Project(
+        name=project.name,
+        category=project.category,
+        location=project.location,
+        start_stake=project.start_stake,
+        end_stake=project.end_stake,
+        construction_unit=project.construction_unit,
+        plan_start_date=project.plan_start_date,
+        plan_end_date=project.plan_end_date,
+        actual_start_date=project.actual_start_date,
+        actual_end_date=project.actual_end_date,
+        estimated_investment=project.estimated_investment,
+        used_investment=project.used_investment,
+        status=project.status,
+        description=project.description,
+    )
+    db.add(db_project)
+    db.flush()
+
+    if project.process_nodes:
+        for node in project.process_nodes:
+            db_node = models.ProcessNode(
+                project_id=db_project.id,
+                process_type=node.process_type,
+                order_index=node.order_index,
+                plan_start_date=node.plan_start_date,
+                plan_end_date=node.plan_end_date,
+                actual_start_date=node.actual_start_date,
+                actual_end_date=node.actual_end_date,
+                status=node.status,
+                is_delayed=node.is_delayed,
+                delay_days=node.delay_days,
+                remark=node.remark,
+            )
+            db.add(db_node)
+
+    db.commit()
+    db.refresh(db_project)
+    return db_project
+
+
+def get_project(db: Session, project_id: int) -> Optional[models.Project]:
+    return db.query(models.Project).filter(models.Project.id == project_id).first()
+
+
+def get_projects(
+    db: Session,
+    category: Optional[ProjectCategory] = None,
+    status: Optional[ProjectStatus] = None,
+    skip: int = 0,
+    limit: int = 100,
+) -> List[models.Project]:
+    query = db.query(models.Project)
+    if category:
+        query = query.filter(models.Project.category == category)
+    if status:
+        query = query.filter(models.Project.status == status)
+    return query.order_by(models.Project.id.desc()).offset(skip).limit(limit).all()
+
+
+def update_project(
+    db: Session, project_id: int, project_update: schemas.ProjectUpdate
+) -> Optional[models.Project]:
+    db_project = get_project(db, project_id)
+    if not db_project:
+        return None
+
+    update_data = project_update.model_dump(exclude_unset=True)
+    for key, value in update_data.items():
+        setattr(db_project, key, value)
+
+    db.commit()
+    db.refresh(db_project)
+    return db_project
+
+
+def delete_project(db: Session, project_id: int) -> bool:
+    db_project = get_project(db, project_id)
+    if not db_project:
+        return False
+    db.delete(db_project)
+    db.commit()
+    return True
+
+
+def generate_default_process_nodes(
+    plan_start_date: date, plan_end_date: date
+) -> List[schemas.ProcessNodeCreate]:
+    total_days = (plan_end_date - plan_start_date).days
+    if total_days <= 0:
+        total_days = 1
+
+    durations = {
+        ProcessType.SUBGRADE: 0.3,
+        ProcessType.PAVING: 0.35,
+        ProcessType.ACCESSORIES: 0.2,
+        ProcessType.FINAL_ACCEPTANCE: 0.15,
+    }
+
+    nodes = []
+    current_date = plan_start_date
+    order = 1
+    for proc_type, ratio in durations.items():
+        days = max(1, int(total_days * ratio))
+        node_end = current_date + timedelta(days=days - 1)
+        if proc_type == ProcessType.FINAL_ACCEPTANCE:
+            node_end = plan_end_date
+
+        nodes.append(schemas.ProcessNodeCreate(
+            process_type=proc_type,
+            order_index=order,
+            plan_start_date=current_date,
+            plan_end_date=node_end,
+            status=ProcessStatus.PENDING,
+        ))
+        current_date = node_end + timedelta(days=1)
+        order += 1
+
+    return nodes
+
+
+def _recalculate_process_status(db: Session, project_id: int):
+    today = date.today()
+    nodes = db.query(models.ProcessNode).filter(
+        models.ProcessNode.project_id == project_id
+    ).order_by(models.ProcessNode.order_index).all()
+
+    for node in nodes:
+        if node.status == ProcessStatus.COMPLETED:
+            if node.actual_end_date and node.actual_end_date > node.plan_end_date:
+                node.is_delayed = True
+                node.delay_days = (node.actual_end_date - node.plan_end_date).days
+            continue
+
+        if node.status == ProcessStatus.IN_PROGRESS:
+            if today > node.plan_end_date:
+                node.is_delayed = True
+                node.delay_days = (today - node.plan_end_date).days
+                node.status = ProcessStatus.DELAYED
+            continue
+
+        if node.status == ProcessStatus.PENDING:
+            if today > node.plan_end_date:
+                node.is_delayed = True
+                node.delay_days = (today - node.plan_end_date).days
+                node.status = ProcessStatus.DELAYED
+
+    db.flush()
+
+
+def _shift_subsequent_nodes(
+    db: Session, project_id: int, from_order_index: int, delay_days: int
+):
+    if delay_days <= 0:
+        return
+
+    nodes = db.query(models.ProcessNode).filter(
+        and_(
+            models.ProcessNode.project_id == project_id,
+            models.ProcessNode.order_index > from_order_index,
+        )
+    ).order_by(models.ProcessNode.order_index).all()
+
+    for node in nodes:
+        if node.status in (ProcessStatus.PENDING, ProcessStatus.DELAYED):
+            node.plan_start_date = node.plan_start_date + timedelta(days=delay_days)
+            node.plan_end_date = node.plan_end_date + timedelta(days=delay_days)
+
+    db.flush()
+
+
+def update_process_node(
+    db: Session, node_id: int, node_update: schemas.ProcessNodeUpdate
+) -> Optional[models.ProcessNode]:
+    db_node = db.query(models.ProcessNode).filter(
+        models.ProcessNode.id == node_id
+    ).first()
+    if not db_node:
+        return None
+
+    old_status = db_node.status
+    old_actual_end = db_node.actual_end_date
+
+    update_data = node_update.model_dump(exclude_unset=True)
+    for key, value in update_data.items():
+        setattr(db_node, key, value)
+
+    if db_node.status == ProcessStatus.IN_PROGRESS and db_node.actual_start_date is None:
+        db_node.actual_start_date = date.today()
+
+    if db_node.status == ProcessStatus.COMPLETED and db_node.actual_end_date is None:
+        db_node.actual_end_date = date.today()
+
+    if db_node.status == ProcessStatus.COMPLETED and db_node.actual_end_date:
+        if db_node.actual_end_date > db_node.plan_end_date:
+            delay = (db_node.actual_end_date - db_node.plan_end_date).days
+            if delay > 0 and not db_node.is_delayed:
+                db_node.is_delayed = True
+                db_node.delay_days = delay
+                _shift_subsequent_nodes(db, db_node.project_id, db_node.order_index, delay)
+
+    project = db.query(models.Project).filter(models.Project.id == db_node.project_id).first()
+    if project:
+        all_nodes = db.query(models.ProcessNode).filter(
+            models.ProcessNode.project_id == project.id
+        ).all()
+        all_completed = all(n.status == ProcessStatus.COMPLETED for n in all_nodes)
+        any_delayed = any(n.is_delayed for n in all_nodes)
+        any_in_progress = any(n.status == ProcessStatus.IN_PROGRESS for n in all_nodes)
+
+        if all_completed:
+            project.status = ProjectStatus.COMPLETED
+            if not project.actual_end_date:
+                project.actual_end_date = date.today()
+        elif any_delayed:
+            project.status = ProjectStatus.DELAYED
+        elif any_in_progress or any(n.status != ProcessStatus.PENDING for n in all_nodes):
+            project.status = ProjectStatus.IN_PROGRESS
+            if not project.actual_start_date and db_node.actual_start_date:
+                project.actual_start_date = db_node.actual_start_date
+
+    db.commit()
+    db.refresh(db_node)
+    return db_node
+
+
+def get_process_nodes(db: Session, project_id: int) -> List[models.ProcessNode]:
+    return db.query(models.ProcessNode).filter(
+        models.ProcessNode.project_id == project_id
+    ).order_by(models.ProcessNode.order_index).all()
+
+
+def create_progress_report(
+    db: Session, report: schemas.ProgressReportCreate
+) -> models.ProgressReport:
+    project = get_project(db, report.project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="工程不存在")
+
+    total_used = project.used_investment + report.used_investment
+    if total_used > project.estimated_investment:
+        excess = total_used - project.estimated_investment
+        raise HTTPException(
+            status_code=400,
+            detail=f"已用投资将超概算！超出 {excess:.2f} 万元，请先办理调概手续。"
+        )
+
+    db_report = models.ProgressReport(
+        project_id=report.project_id,
+        report_date=report.report_date,
+        mileage_or_location=report.mileage_or_location,
+        image_progress=report.image_progress,
+        used_investment=report.used_investment,
+        description=report.description,
+    )
+    db.add(db_report)
+
+    project.used_investment = total_used
+    if not project.actual_start_date:
+        project.actual_start_date = report.report_date
+    if project.status == ProjectStatus.NOT_STARTED:
+        project.status = ProjectStatus.IN_PROGRESS
+
+    db.commit()
+    db.refresh(db_report)
+    return db_report
+
+
+def get_progress_reports(
+    db: Session, project_id: Optional[int] = None, skip: int = 0, limit: int = 100
+) -> List[models.ProgressReport]:
+    query = db.query(models.ProgressReport)
+    if project_id:
+        query = query.filter(models.ProgressReport.project_id == project_id)
+    return query.order_by(models.ProgressReport.report_date.desc()).offset(skip).limit(limit).all()
+
+
+def _check_traffic_conflict(
+    db: Session,
+    closed_location: str,
+    plan_start_date: date,
+    plan_end_date: date,
+    exclude_id: Optional[int] = None,
+) -> List[models.TrafficControl]:
+    query = db.query(models.TrafficControl).filter(
+        and_(
+            models.TrafficControl.closed_location == closed_location,
+            models.TrafficControl.is_active == True,
+            models.TrafficControl.plan_start_date <= plan_end_date,
+            models.TrafficControl.plan_end_date >= plan_start_date,
+        )
+    )
+    if exclude_id:
+        query = query.filter(models.TrafficControl.id != exclude_id)
+    return query.all()
+
+
+def create_traffic_control(
+    db: Session, control: schemas.TrafficControlCreate
+) -> models.TrafficControl:
+    project = get_project(db, control.project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="工程不存在")
+
+    conflicts = _check_traffic_conflict(
+        db, control.closed_location, control.plan_start_date, control.plan_end_date
+    )
+    if conflicts:
+        conflict_info = "; ".join([
+            f"ID:{c.id}({c.plan_start_date}至{c.plan_end_date})" for c in conflicts
+        ])
+        raise HTTPException(
+            status_code=400,
+            detail=f"该路段/泊位在同期已有封闭安排，存在冲突：{conflict_info}，请调整封闭计划。"
+        )
+
+    db_control = models.TrafficControl(
+        project_id=control.project_id,
+        control_type=control.control_type,
+        closed_location=control.closed_location,
+        plan_start_date=control.plan_start_date,
+        plan_end_date=control.plan_end_date,
+        detour_arrangement=control.detour_arrangement,
+        is_active=control.is_active,
+        remark=control.remark,
+    )
+    db.add(db_control)
+    db.commit()
+    db.refresh(db_control)
+    return db_control
+
+
+def update_traffic_control(
+    db: Session, control_id: int, control_update: schemas.TrafficControlUpdate
+) -> Optional[models.TrafficControl]:
+    db_control = db.query(models.TrafficControl).filter(
+        models.TrafficControl.id == control_id
+    ).first()
+    if not db_control:
+        return None
+
+    update_data = control_update.model_dump(exclude_unset=True)
+
+    new_location = update_data.get("closed_location", db_control.closed_location)
+    new_start = update_data.get("plan_start_date", db_control.plan_start_date)
+    new_end = update_data.get("plan_end_date", db_control.plan_end_date)
+
+    if "closed_location" in update_data or "plan_start_date" in update_data or "plan_end_date" in update_data:
+        conflicts = _check_traffic_conflict(
+            db, new_location, new_start, new_end, exclude_id=control_id
+        )
+        if conflicts:
+            conflict_info = "; ".join([
+                f"ID:{c.id}({c.plan_start_date}至{c.plan_end_date})" for c in conflicts
+            ])
+            raise HTTPException(
+                status_code=400,
+                detail=f"该路段/泊位在同期已有封闭安排，存在冲突：{conflict_info}，请调整封闭计划。"
+            )
+
+    for key, value in update_data.items():
+        setattr(db_control, key, value)
+
+    db.commit()
+    db.refresh(db_control)
+    return db_control
+
+
+def get_traffic_controls(
+    db: Session,
+    project_id: Optional[int] = None,
+    is_active: Optional[bool] = None,
+    skip: int = 0,
+    limit: int = 100,
+) -> List[models.TrafficControl]:
+    query = db.query(models.TrafficControl)
+    if project_id:
+        query = query.filter(models.TrafficControl.project_id == project_id)
+    if is_active is not None:
+        query = query.filter(models.TrafficControl.is_active == is_active)
+    return query.order_by(models.TrafficControl.plan_start_date.desc()).offset(skip).limit(limit).all()
+
+
+def delete_traffic_control(db: Session, control_id: int) -> bool:
+    db_control = db.query(models.TrafficControl).filter(
+        models.TrafficControl.id == control_id
+    ).first()
+    if not db_control:
+        return False
+    db.delete(db_control)
+    db.commit()
+    return True
+
+
+def get_statistics(db: Session) -> dict:
+    today = date.today()
+
+    for project in db.query(models.Project).all():
+        _recalculate_process_status(db, project.id)
+    db.commit()
+
+    project_counts_by_category = {}
+    for cat in ProjectCategory:
+        count = db.query(func.count(models.Project.id)).filter(
+            models.Project.category == cat
+        ).scalar()
+        project_counts_by_category[cat.value] = count
+
+    total_investment = db.query(func.sum(models.Project.estimated_investment)).scalar() or 0.0
+    total_used_investment = db.query(func.sum(models.Project.used_investment)).scalar() or 0.0
+    investment_execution_rate = (
+        (total_used_investment / total_investment * 100) if total_investment > 0 else 0.0
+    )
+
+    total_projects = db.query(func.count(models.Project.id)).scalar() or 0
+    completed_projects = db.query(func.count(models.Project.id)).filter(
+        models.Project.status == ProjectStatus.COMPLETED
+    ).scalar() or 0
+
+    completed_query = db.query(models.Project).filter(
+        models.Project.status == ProjectStatus.COMPLETED
+    ).all()
+    on_time_count = 0
+    for p in completed_query:
+        if p.actual_end_date and p.plan_end_date:
+            if p.actual_end_date <= p.plan_end_date:
+                on_time_count += 1
+    on_time_completion_rate = (
+        (on_time_count / completed_projects * 100) if completed_projects > 0 else 0.0
+    )
+
+    in_progress_projects = db.query(models.Project).filter(
+        models.Project.status.in_([ProjectStatus.IN_PROGRESS, ProjectStatus.DELAYED])
+    ).all()
+
+    progress_distribution = {
+        ProcessType.SUBGRADE.value: 0,
+        ProcessType.PAVING.value: 0,
+        ProcessType.ACCESSORIES.value: 0,
+        ProcessType.FINAL_ACCEPTANCE.value: 0,
+    }
+
+    for project in in_progress_projects:
+        nodes = db.query(models.ProcessNode).filter(
+            models.ProcessNode.project_id == project.id
+        ).order_by(models.ProcessNode.order_index).all()
+
+        current_node = None
+        for node in nodes:
+            if node.status in (ProcessStatus.IN_PROGRESS, ProcessStatus.DELAYED):
+                current_node = node
+                break
+            elif node.status == ProcessStatus.PENDING:
+                current_node = node
+                break
+
+        if current_node:
+            progress_distribution[current_node.process_type.value] += 1
+
+    delayed_projects = db.query(models.Project).filter(
+        models.Project.status == ProjectStatus.DELAYED
+    ).all()
+
+    return {
+        "project_counts_by_category": project_counts_by_category,
+        "total_investment": total_investment,
+        "total_used_investment": total_used_investment,
+        "investment_execution_rate": round(investment_execution_rate, 2),
+        "total_projects": total_projects,
+        "completed_projects": completed_projects,
+        "on_time_completion_rate": round(on_time_completion_rate, 2),
+        "in_progress_count": len(in_progress_projects),
+        "progress_distribution": progress_distribution,
+        "delayed_projects": delayed_projects,
+    }
