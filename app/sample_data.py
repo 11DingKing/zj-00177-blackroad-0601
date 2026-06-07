@@ -68,7 +68,7 @@ def init_sample_data(db: Session):
         plan_start_date=today - timedelta(days=150),
         plan_end_date=today - timedelta(days=10),
         estimated_investment=680.0,
-        used_investment=695.0,
+        used_investment=665.0,
         status=ProjectStatus.DELAYED,
         description="镇区主干道1.8公里电力、通信用管线入地改造，含综合管廊建设",
         process_nodes=crud.generate_default_process_nodes(
@@ -351,7 +351,7 @@ def _add_project3_reports(db: Session, project_id: int, today: date):
             report_date=today - timedelta(days=30),
             mileage_or_location="K0+000 ~ K1+800",
             image_progress=78.0,
-            used_investment=320.0,
+            used_investment=290.0,
             description="管线敷设完成，正在进行路面恢复施工",
         ),
     ]

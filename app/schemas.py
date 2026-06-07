@@ -73,6 +73,7 @@ class ProjectUpdate(BaseModel):
     actual_start_date: Optional[date] = None
     actual_end_date: Optional[date] = None
     estimated_investment: Optional[float] = Field(None, ge=0)
+    used_investment: Optional[float] = Field(None, ge=0)
     status: Optional[ProjectStatus] = None
     description: Optional[str] = None
 

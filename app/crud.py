@@ -1,8 +1,9 @@
 from sqlalchemy.orm import Session
 from sqlalchemy import and_, func
 from datetime import date, timedelta, datetime
-from typing import List, Optional
+from typing import List, Optional, Tuple
 from fastapi import HTTPException
+import re
 
 from . import models, schemas
 from .models import (
@@ -11,6 +12,13 @@ from .models import (
 
 
 def create_project(db: Session, project: schemas.ProjectCreate) -> models.Project:
+    if project.used_investment > project.estimated_investment:
+        excess = project.used_investment - project.estimated_investment
+        raise HTTPException(
+            status_code=400,
+            detail=f"已用投资({project.used_investment:.2f}万元)超过概算投资({project.estimated_investment:.2f}万元)，超出{excess:.2f}万元，请先办理调概手续。"
+        )
+
     db_project = models.Project(
         name=project.name,
         category=project.category,
@@ -53,7 +61,12 @@ def create_project(db: Session, project: schemas.ProjectCreate) -> models.Projec
 
 
 def get_project(db: Session, project_id: int) -> Optional[models.Project]:
-    return db.query(models.Project).filter(models.Project.id == project_id).first()
+    project = db.query(models.Project).filter(models.Project.id == project_id).first()
+    if project:
+        _recalculate_process_status(db, project_id)
+        db.commit()
+        db.refresh(project)
+    return project
 
 
 def get_projects(
@@ -63,6 +76,11 @@ def get_projects(
     skip: int = 0,
     limit: int = 100,
 ) -> List[models.Project]:
+    all_projects = db.query(models.Project).all()
+    for p in all_projects:
+        _recalculate_process_status(db, p.id)
+    db.commit()
+
     query = db.query(models.Project)
     if category:
         query = query.filter(models.Project.category == category)
@@ -74,11 +92,22 @@ def get_projects(
 def update_project(
     db: Session, project_id: int, project_update: schemas.ProjectUpdate
 ) -> Optional[models.Project]:
-    db_project = get_project(db, project_id)
+    db_project = db.query(models.Project).filter(models.Project.id == project_id).first()
     if not db_project:
         return None
 
     update_data = project_update.model_dump(exclude_unset=True)
+
+    new_estimated = update_data.get("estimated_investment", db_project.estimated_investment)
+    new_used = update_data.get("used_investment", db_project.used_investment)
+
+    if new_used > new_estimated:
+        excess = new_used - new_estimated
+        raise HTTPException(
+            status_code=400,
+            detail=f"已用投资({new_used:.2f}万元)超过概算投资({new_estimated:.2f}万元)，超出{excess:.2f}万元，请先办理调概手续。"
+        )
+
     for key, value in update_data.items():
         setattr(db_project, key, value)
 
@@ -138,25 +167,102 @@ def _recalculate_process_status(db: Session, project_id: int):
         models.ProcessNode.project_id == project_id
     ).order_by(models.ProcessNode.order_index).all()
 
+    cumulative_delay = 0
+
     for node in nodes:
+        if cumulative_delay > 0 and node.status in (ProcessStatus.PENDING, ProcessStatus.DELAYED):
+            node.plan_start_date = node.plan_start_date + timedelta(days=cumulative_delay)
+            node.plan_end_date = node.plan_end_date + timedelta(days=cumulative_delay)
+
         if node.status == ProcessStatus.COMPLETED:
             if node.actual_end_date and node.actual_end_date > node.plan_end_date:
+                new_delay = (node.actual_end_date - node.plan_end_date).days
+                if new_delay > node.delay_days:
+                    extra_delay = new_delay - node.delay_days
+                    cumulative_delay += extra_delay
                 node.is_delayed = True
-                node.delay_days = (node.actual_end_date - node.plan_end_date).days
+                node.delay_days = new_delay
+            else:
+                if node.delay_days > 0:
+                    cumulative_delay -= node.delay_days
+                node.is_delayed = False
+                node.delay_days = 0
             continue
 
         if node.status == ProcessStatus.IN_PROGRESS:
             if today > node.plan_end_date:
+                new_delay = (today - node.plan_end_date).days
+                if new_delay > node.delay_days:
+                    extra_delay = new_delay - node.delay_days
+                    cumulative_delay += extra_delay
                 node.is_delayed = True
-                node.delay_days = (today - node.plan_end_date).days
+                node.delay_days = new_delay
                 node.status = ProcessStatus.DELAYED
+            else:
+                if node.delay_days > 0:
+                    cumulative_delay -= node.delay_days
+                node.is_delayed = False
+                node.delay_days = 0
             continue
 
         if node.status == ProcessStatus.PENDING:
             if today > node.plan_end_date:
+                new_delay = (today - node.plan_end_date).days
+                if new_delay > node.delay_days:
+                    extra_delay = new_delay - node.delay_days
+                    cumulative_delay += extra_delay
                 node.is_delayed = True
-                node.delay_days = (today - node.plan_end_date).days
+                node.delay_days = new_delay
                 node.status = ProcessStatus.DELAYED
+            else:
+                if node.delay_days > 0:
+                    cumulative_delay -= node.delay_days
+                node.is_delayed = False
+                node.delay_days = 0
+
+        if node.status == ProcessStatus.DELAYED:
+            ref_date = node.actual_end_date or today
+            if ref_date > node.plan_end_date:
+                new_delay = (ref_date - node.plan_end_date).days
+                if new_delay > node.delay_days:
+                    extra_delay = new_delay - node.delay_days
+                    cumulative_delay += extra_delay
+                node.is_delayed = True
+                node.delay_days = new_delay
+            else:
+                if node.delay_days > 0:
+                    cumulative_delay -= node.delay_days
+                node.is_delayed = False
+                node.delay_days = 0
+                if node.actual_end_date:
+                    node.status = ProcessStatus.COMPLETED
+                elif node.actual_start_date:
+                    node.status = ProcessStatus.IN_PROGRESS
+                else:
+                    node.status = ProcessStatus.PENDING
+
+    project = db.query(models.Project).filter(models.Project.id == project_id).first()
+    if project and nodes:
+        all_nodes = db.query(models.ProcessNode).filter(
+            models.ProcessNode.project_id == project_id
+        ).all()
+        any_delayed = any(n.is_delayed for n in all_nodes)
+        all_completed = all(n.status == ProcessStatus.COMPLETED for n in all_nodes)
+        any_in_progress = any(
+            n.status in (ProcessStatus.IN_PROGRESS, ProcessStatus.DELAYED)
+            for n in all_nodes
+        )
+
+        if all_completed:
+            project.status = ProjectStatus.COMPLETED
+        elif any_delayed:
+            project.status = ProjectStatus.DELAYED
+        elif any_in_progress or any(n.status != ProcessStatus.PENDING for n in all_nodes):
+            project.status = ProjectStatus.IN_PROGRESS
+
+        last_node = max(all_nodes, key=lambda n: n.order_index)
+        if last_node.plan_end_date > project.plan_end_date:
+            project.plan_end_date = last_node.plan_end_date
 
     db.flush()
 
@@ -179,6 +285,15 @@ def _shift_subsequent_nodes(
             node.plan_start_date = node.plan_start_date + timedelta(days=delay_days)
             node.plan_end_date = node.plan_end_date + timedelta(days=delay_days)
 
+    project = db.query(models.Project).filter(models.Project.id == project_id).first()
+    if project and nodes:
+        all_nodes = db.query(models.ProcessNode).filter(
+            models.ProcessNode.project_id == project_id
+        ).all()
+        last_node = max(all_nodes, key=lambda n: n.order_index)
+        if last_node.plan_end_date > project.plan_end_date:
+            project.plan_end_date = last_node.plan_end_date
+
     db.flush()
 
 
@@ -191,8 +306,7 @@ def update_process_node(
     if not db_node:
         return None
 
-    old_status = db_node.status
-    old_actual_end = db_node.actual_end_date
+    old_delay_days = db_node.delay_days
 
     update_data = node_update.model_dump(exclude_unset=True)
     for key, value in update_data.items():
@@ -204,13 +318,38 @@ def update_process_node(
     if db_node.status == ProcessStatus.COMPLETED and db_node.actual_end_date is None:
         db_node.actual_end_date = date.today()
 
-    if db_node.status == ProcessStatus.COMPLETED and db_node.actual_end_date:
-        if db_node.actual_end_date > db_node.plan_end_date:
-            delay = (db_node.actual_end_date - db_node.plan_end_date).days
-            if delay > 0 and not db_node.is_delayed:
-                db_node.is_delayed = True
-                db_node.delay_days = delay
-                _shift_subsequent_nodes(db, db_node.project_id, db_node.order_index, delay)
+    today = date.today()
+    ref_date = None
+    if db_node.status == ProcessStatus.COMPLETED:
+        ref_date = db_node.actual_end_date
+    elif db_node.status in (ProcessStatus.IN_PROGRESS, ProcessStatus.DELAYED):
+        ref_date = today
+
+    current_delay = 0
+    if ref_date and ref_date > db_node.plan_end_date:
+        current_delay = (ref_date - db_node.plan_end_date).days
+
+    if current_delay > 0:
+        db_node.is_delayed = True
+        db_node.delay_days = current_delay
+        if db_node.status == ProcessStatus.IN_PROGRESS:
+            db_node.status = ProcessStatus.DELAYED
+    else:
+        db_node.is_delayed = False
+        db_node.delay_days = 0
+        if db_node.status == ProcessStatus.DELAYED:
+            if db_node.actual_end_date:
+                db_node.status = ProcessStatus.COMPLETED
+            elif db_node.actual_start_date:
+                db_node.status = ProcessStatus.IN_PROGRESS
+            else:
+                db_node.status = ProcessStatus.PENDING
+
+    delay_delta = db_node.delay_days - old_delay_days
+    if delay_delta != 0:
+        _shift_subsequent_nodes(
+            db, db_node.project_id, db_node.order_index, delay_delta
+        )
 
     project = db.query(models.Project).filter(models.Project.id == db_node.project_id).first()
     if project:
@@ -219,18 +358,29 @@ def update_process_node(
         ).all()
         all_completed = all(n.status == ProcessStatus.COMPLETED for n in all_nodes)
         any_delayed = any(n.is_delayed for n in all_nodes)
-        any_in_progress = any(n.status == ProcessStatus.IN_PROGRESS for n in all_nodes)
+        any_in_progress = any(
+            n.status in (ProcessStatus.IN_PROGRESS, ProcessStatus.DELAYED)
+            for n in all_nodes
+        )
 
         if all_completed:
             project.status = ProjectStatus.COMPLETED
             if not project.actual_end_date:
-                project.actual_end_date = date.today()
+                last_completed = max(
+                    (n.actual_end_date for n in all_nodes if n.actual_end_date),
+                    default=date.today()
+                )
+                project.actual_end_date = last_completed
         elif any_delayed:
             project.status = ProjectStatus.DELAYED
         elif any_in_progress or any(n.status != ProcessStatus.PENDING for n in all_nodes):
             project.status = ProjectStatus.IN_PROGRESS
             if not project.actual_start_date and db_node.actual_start_date:
                 project.actual_start_date = db_node.actual_start_date
+
+        last_node = max(all_nodes, key=lambda n: n.order_index)
+        if last_node.plan_end_date > project.plan_end_date:
+            project.plan_end_date = last_node.plan_end_date
 
     db.commit()
     db.refresh(db_node)
@@ -288,6 +438,100 @@ def get_progress_reports(
     return query.order_by(models.ProgressReport.report_date.desc()).offset(skip).limit(limit).all()
 
 
+def _parse_stake_value(s: str) -> Optional[float]:
+    s = s.strip()
+    m = re.match(r'^[Kk]?(\d+)\+(\d+(?:\.\d+)?)$', s)
+    if m:
+        return int(m.group(1)) * 1000 + float(m.group(2))
+    m2 = re.match(r'^[Kk]?(\d+(?:\.\d+)?)$', s)
+    if m2:
+        return float(m2.group(1))
+    return None
+
+
+def _parse_stake_range(location: str) -> Optional[Tuple[str, Optional[float], Optional[float]]]:
+    patterns = [
+        r'^(.+?)\s*([Kk]?\d+\+\d+(?:\.\d+)?)\s*[~～\-—]\s*([Kk]?\d+\+\d+(?:\.\d+)?)\s*$',
+        r'^(.+?)\s*([Kk]?\d+(?:\.\d+)?)\s*[~～\-—]\s*([Kk]?\d+(?:\.\d+)?)\s*$',
+    ]
+    for pat in patterns:
+        m = re.match(pat, location)
+        if m:
+            road = m.group(1).strip()
+            start = _parse_stake_value(m.group(2))
+            end = _parse_stake_value(m.group(3))
+            if start is not None and end is not None:
+                if start > end:
+                    start, end = end, start
+                return (road, start, end)
+    return None
+
+
+def _parse_berth(location: str) -> Optional[Tuple[str, List[int]]]:
+    m = re.match(r'^(.+?泊位)(\d+)\s*#?\s*[~～\-—]\s*(\d+)\s*#?\s*$', location)
+    if m:
+        dock = m.group(1).strip()
+        n1 = int(m.group(2))
+        n2 = int(m.group(3))
+        start_n, end_n = min(n1, n2), max(n1, n2)
+        return (dock, list(range(start_n, end_n + 1)))
+
+    m = re.match(r'^(.+?)(\d+)\s*#?\s*[~～\-—]\s*(\d+)\s*#?\s*泊位\s*$', location)
+    if m:
+        dock = m.group(1).strip()
+        n1 = int(m.group(2))
+        n2 = int(m.group(3))
+        start_n, end_n = min(n1, n2), max(n1, n2)
+        return (dock, list(range(start_n, end_n + 1)))
+
+    m = re.match(r'^(.+?泊位)(\d+)\s*#?\s*$', location)
+    if m:
+        dock = m.group(1).strip()
+        num = int(m.group(2))
+        return (dock, [num])
+
+    m = re.match(r'^(.+?)(\d+)\s*#?\s*泊位\s*$', location)
+    if m:
+        dock = m.group(1).strip()
+        num = int(m.group(2))
+        return (dock, [num])
+
+    return None
+
+
+def _locations_conflict(loc_a: str, loc_b: str) -> bool:
+    if loc_a == loc_b:
+        return True
+
+    stake_a = _parse_stake_range(loc_a)
+    stake_b = _parse_stake_range(loc_b)
+    if stake_a and stake_b:
+        road_a, sa_start, sa_end = stake_a
+        road_b, sb_start, sb_end = stake_b
+        if road_a == road_b and sa_start is not None and sb_start is not None:
+            if sa_start <= sb_end and sb_start <= sa_end:
+                return True
+            if abs(sa_end - sb_start) <= 50 or abs(sb_end - sa_start) <= 50:
+                return True
+
+    berth_a = _parse_berth(loc_a)
+    berth_b = _parse_berth(loc_b)
+    if berth_a and berth_b:
+        dock_a, nums_a = berth_a
+        dock_b, nums_b = berth_b
+        if dock_a == dock_b:
+            for na in nums_a:
+                for nb in nums_b:
+                    if abs(na - nb) <= 1:
+                        return True
+
+    a_in_b = (loc_a in loc_b) or (loc_b in loc_a)
+    if a_in_b:
+        return True
+
+    return False
+
+
 def _check_traffic_conflict(
     db: Session,
     closed_location: str,
@@ -297,7 +541,6 @@ def _check_traffic_conflict(
 ) -> List[models.TrafficControl]:
     query = db.query(models.TrafficControl).filter(
         and_(
-            models.TrafficControl.closed_location == closed_location,
             models.TrafficControl.is_active == True,
             models.TrafficControl.plan_start_date <= plan_end_date,
             models.TrafficControl.plan_end_date >= plan_start_date,
@@ -305,7 +548,43 @@ def _check_traffic_conflict(
     )
     if exclude_id:
         query = query.filter(models.TrafficControl.id != exclude_id)
-    return query.all()
+
+    candidates = query.all()
+    conflicts = []
+    for c in candidates:
+        if _locations_conflict(closed_location, c.closed_location):
+            conflicts.append(c)
+    return conflicts
+
+
+def _conflict_type(loc_a: str, loc_b: str) -> str:
+    if loc_a == loc_b:
+        return "同一路段/泊位"
+    stake_a = _parse_stake_range(loc_a)
+    stake_b = _parse_stake_range(loc_b)
+    if stake_a and stake_b:
+        road_a, sa_start, sa_end = stake_a
+        road_b, sb_start, sb_end = stake_b
+        if road_a == road_b and sa_start is not None and sb_start is not None:
+            if sa_start <= sb_end and sb_start <= sa_end:
+                return "路段桩号重叠"
+            if abs(sa_end - sb_start) <= 50 or abs(sb_end - sa_start) <= 50:
+                return "相邻路段（间距≤50米）"
+    berth_a = _parse_berth(loc_a)
+    berth_b = _parse_berth(loc_b)
+    if berth_a and berth_b:
+        dock_a, nums_a = berth_a
+        dock_b, nums_b = berth_b
+        if dock_a == dock_b:
+            for na in nums_a:
+                for nb in nums_b:
+                    if na == nb:
+                        return "同一泊位"
+                    if abs(na - nb) == 1:
+                        return f"相邻泊位（{na}#与{nb}#）"
+    if (loc_a in loc_b) or (loc_b in loc_a):
+        return "包含关系"
+    return "位置冲突"
 
 
 def create_traffic_control(
@@ -320,11 +599,12 @@ def create_traffic_control(
     )
     if conflicts:
         conflict_info = "; ".join([
-            f"ID:{c.id}({c.plan_start_date}至{c.plan_end_date})" for c in conflicts
+            f"ID:{c.id}[{_conflict_type(control.closed_location, c.closed_location)}]{c.closed_location}({c.plan_start_date}至{c.plan_end_date})"
+            for c in conflicts
         ])
         raise HTTPException(
             status_code=400,
-            detail=f"该路段/泊位在同期已有封闭安排，存在冲突：{conflict_info}，请调整封闭计划。"
+            detail=f"封闭计划存在冲突：{conflict_info}，请调整封闭时段或路段。"
         )
 
     db_control = models.TrafficControl(
@@ -364,11 +644,12 @@ def update_traffic_control(
         )
         if conflicts:
             conflict_info = "; ".join([
-                f"ID:{c.id}({c.plan_start_date}至{c.plan_end_date})" for c in conflicts
+                f"ID:{c.id}[{_conflict_type(new_location, c.closed_location)}]{c.closed_location}({c.plan_start_date}至{c.plan_end_date})"
+                for c in conflicts
             ])
             raise HTTPException(
                 status_code=400,
-                detail=f"该路段/泊位在同期已有封闭安排，存在冲突：{conflict_info}，请调整封闭计划。"
+                detail=f"封闭计划存在冲突：{conflict_info}，请调整封闭时段或路段。"
             )
 
     for key, value in update_data.items():
