@@ -33,6 +33,30 @@ class ProcessStatus(str, enum.Enum):
     DELAYED = "拖期"
 
 
+class ChangeType(str, enum.Enum):
+    QUANTITY_ADJUST = "工程量增减"
+    MATERIAL_PRICE = "材料价格调整"
+    DESIGN_CHANGE = "设计变更"
+    CONSTRUCTION_METHOD = "施工方案调整"
+    OTHER = "其他"
+
+
+class ChangeStatus(str, enum.Enum):
+    DRAFT = "草稿"
+    PENDING = "待审批"
+    APPROVING = "审批中"
+    APPROVED = "已批准"
+    REJECTED = "已驳回"
+    CANCELLED = "已撤销"
+
+
+class ApprovalLevel(str, enum.Enum):
+    PROJECT_MANAGER = "项目负责人"
+    DEPARTMENT_HEAD = "部门负责人"
+    CHIEF_ENGINEER = "总工程师"
+    DIRECTOR = "主管领导"
+
+
 class Project(Base):
     __tablename__ = "projects"
 
@@ -57,6 +81,8 @@ class Project(Base):
     process_nodes = relationship("ProcessNode", back_populates="project", cascade="all, delete-orphan")
     progress_reports = relationship("ProgressReport", back_populates="project", cascade="all, delete-orphan")
     traffic_controls = relationship("TrafficControl", back_populates="project", cascade="all, delete-orphan")
+    change_requests = relationship("ChangeRequest", back_populates="project", cascade="all, delete-orphan")
+    baseline_logs = relationship("InvestmentBaselineLog", back_populates="project", cascade="all, delete-orphan")
 
 
 class ProcessNode(Base):
@@ -110,3 +136,63 @@ class TrafficControl(Base):
     created_at = Column(DateTime, default=datetime.now)
 
     project = relationship("Project", back_populates="traffic_controls")
+
+
+class ChangeRequest(Base):
+    __tablename__ = "change_requests"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    change_no = Column(String(50), nullable=False, unique=True)
+    change_type = Column(Enum(ChangeType), nullable=False)
+    title = Column(String(300), nullable=False)
+    reason = Column(Text, nullable=False)
+    involved_process_types = Column(String(500))
+    investment_delta = Column(Float, nullable=False, default=0.0)
+    schedule_delta_days = Column(Integer, nullable=False, default=0)
+    originator = Column(String(100))
+    submit_date = Column(Date, nullable=False)
+    status = Column(Enum(ChangeStatus), default=ChangeStatus.DRAFT)
+    current_approval_level = Column(Enum(ApprovalLevel))
+    required_approval_level = Column(Enum(ApprovalLevel), nullable=False)
+    remark = Column(Text)
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+    project = relationship("Project", back_populates="change_requests")
+    approvals = relationship("ChangeApproval", back_populates="change_request", cascade="all, delete-orphan")
+
+
+class ChangeApproval(Base):
+    __tablename__ = "change_approvals"
+
+    id = Column(Integer, primary_key=True, index=True)
+    change_request_id = Column(Integer, ForeignKey("change_requests.id"), nullable=False)
+    approval_level = Column(Enum(ApprovalLevel), nullable=False)
+    approver = Column(String(100), nullable=False)
+    approval_date = Column(Date)
+    decision = Column(Boolean)
+    comment = Column(Text)
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+    change_request = relationship("ChangeRequest", back_populates="approvals")
+
+
+class InvestmentBaselineLog(Base):
+    __tablename__ = "investment_baseline_logs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    change_request_id = Column(Integer, ForeignKey("change_requests.id"))
+    old_estimated_investment = Column(Float, nullable=False)
+    new_estimated_investment = Column(Float, nullable=False)
+    old_plan_end_date = Column(Date)
+    new_plan_end_date = Column(Date)
+    adjustment_reason = Column(Text, nullable=False)
+    effective_date = Column(Date, nullable=False)
+    operator = Column(String(100))
+    created_at = Column(DateTime, default=datetime.now)
+
+    project = relationship("Project", back_populates="baseline_logs")
+    change_request = relationship("ChangeRequest")

@@ -2,7 +2,8 @@ from pydantic import BaseModel, Field
 from datetime import date, datetime
 from typing import List, Optional
 from .models import (
-    ProjectCategory, ProjectStatus, ProcessType, ProcessStatus
+    ProjectCategory, ProjectStatus, ProcessType, ProcessStatus,
+    ChangeType, ChangeStatus, ApprovalLevel
 )
 
 
@@ -142,9 +143,115 @@ class TrafficControl(TrafficControlBase):
         from_attributes = True
 
 
+class ChangeApprovalBase(BaseModel):
+    approval_level: ApprovalLevel
+    approver: str
+    approval_date: Optional[date] = None
+    decision: Optional[bool] = None
+    comment: Optional[str] = None
+
+
+class ChangeApprovalCreate(ChangeApprovalBase):
+    change_request_id: int
+
+
+class ChangeApproval(ChangeApprovalBase):
+    id: int
+    created_at: datetime
+    updated_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class ChangeRequestBase(BaseModel):
+    change_type: ChangeType
+    title: str
+    reason: str
+    involved_process_types: Optional[str] = None
+    investment_delta: float = Field(..., description="增减投资（万元，正值调增，负值调减）")
+    schedule_delta_days: int = Field(0, description="增减工期（天，正值顺延，负值提前）")
+    originator: Optional[str] = None
+    submit_date: date
+    remark: Optional[str] = None
+
+
+class ChangeRequestCreate(ChangeRequestBase):
+    project_id: int
+
+
+class ChangeRequestSubmit(BaseModel):
+    pass
+
+
+class ChangeRequestUpdate(BaseModel):
+    change_type: Optional[ChangeType] = None
+    title: Optional[str] = None
+    reason: Optional[str] = None
+    involved_process_types: Optional[str] = None
+    investment_delta: Optional[float] = None
+    schedule_delta_days: Optional[int] = None
+    originator: Optional[str] = None
+    submit_date: Optional[date] = None
+    remark: Optional[str] = None
+
+
+class ChangeRequestApproval(BaseModel):
+    approver: str
+    decision: bool
+    comment: Optional[str] = None
+
+
+class ChangeRequest(ChangeRequestBase):
+    id: int
+    project_id: int
+    change_no: str
+    status: ChangeStatus
+    current_approval_level: Optional[ApprovalLevel] = None
+    required_approval_level: ApprovalLevel
+    approvals: List[ChangeApproval] = []
+    created_at: datetime
+    updated_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class InvestmentBaselineLog(BaseModel):
+    id: int
+    project_id: int
+    change_request_id: Optional[int] = None
+    old_estimated_investment: float
+    new_estimated_investment: float
+    old_plan_end_date: Optional[date] = None
+    new_plan_end_date: Optional[date] = None
+    adjustment_reason: str
+    effective_date: date
+    operator: Optional[str] = None
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
 class ProjectWithDetails(Project):
     progress_reports: List[ProgressReport] = []
     traffic_controls: List[TrafficControl] = []
+    change_requests: List[ChangeRequest] = []
+    baseline_logs: List[InvestmentBaselineLog] = []
+
+
+class ProjectChangeStats(BaseModel):
+    project_id: int
+    project_name: str
+    change_count: int
+    approved_change_count: int
+    total_investment_delta: float
+    total_schedule_delta_days: int
+    original_estimated_investment: float
+    current_estimated_investment: float
+    original_plan_end_date: Optional[date] = None
+    current_plan_end_date: Optional[date] = None
 
 
 class StatisticsResponse(BaseModel):
@@ -158,3 +265,7 @@ class StatisticsResponse(BaseModel):
     in_progress_projects: int
     progress_distribution: dict
     delayed_projects: List[Project]
+    total_change_count: int
+    total_approved_investment_delta: float
+    total_approved_schedule_delta_days: int
+    project_change_stats: List[ProjectChangeStats]

@@ -6,7 +6,7 @@ from datetime import date
 
 from .database import engine, SessionLocal, Base, get_db
 from . import models, schemas, crud
-from .models import ProjectCategory, ProjectStatus
+from .models import ProjectCategory, ProjectStatus, ChangeStatus
 from .sample_data import init_sample_data
 
 
@@ -206,9 +206,9 @@ def delete_traffic_control(control_id: int, db: Session = Depends(get_db)):
     return {"message": "删除成功"}
 
 
-@app.get("/statistics", summary="统计分析数据")
+@app.get("/statistics", summary="统计分析数据（含变更调概统计）")
 def get_statistics(db: Session = Depends(get_db)):
-    stats = crud.get_statistics(db)
+    stats = crud.get_statistics_with_changes(db)
 
     delayed_projects_schemas = [
         schemas.Project.model_validate(p) for p in stats["delayed_projects"]
@@ -225,4 +225,85 @@ def get_statistics(db: Session = Depends(get_db)):
         "in_progress_count": stats["in_progress_count"],
         "progress_distribution": stats["progress_distribution"],
         "delayed_projects": delayed_projects_schemas,
+        "total_change_count": stats["total_change_count"],
+        "total_approved_investment_delta": stats["total_approved_investment_delta"],
+        "total_approved_schedule_delta_days": stats["total_approved_schedule_delta_days"],
+        "project_change_stats": stats["project_change_stats"],
     }
+
+
+@app.post("/change-requests", response_model=schemas.ChangeRequest, summary="创建变更签证申请（草稿）")
+def create_change_request(
+    change: schemas.ChangeRequestCreate,
+    db: Session = Depends(get_db),
+):
+    return crud.create_change_request(db, change)
+
+
+@app.get("/change-requests", response_model=List[schemas.ChangeRequest], summary="查询变更签证列表")
+def list_change_requests(
+    project_id: Optional[int] = Query(None, description="工程ID"),
+    status: Optional[ChangeStatus] = Query(None, description="变更状态"),
+    skip: int = 0,
+    limit: int = 100,
+    db: Session = Depends(get_db),
+):
+    return crud.get_change_requests(db, project_id=project_id, status=status, skip=skip, limit=limit)
+
+
+@app.get("/change-requests/{change_id}", response_model=schemas.ChangeRequest, summary="获取变更签证详情")
+def get_change_request(change_id: int, db: Session = Depends(get_db)):
+    change = crud.get_change_request(db, change_id)
+    if not change:
+        raise HTTPException(status_code=404, detail="变更签证不存在")
+    return change
+
+
+@app.put("/change-requests/{change_id}", response_model=schemas.ChangeRequest, summary="修改变更签证（仅草稿或已驳回）")
+def update_change_request(
+    change_id: int,
+    change_update: schemas.ChangeRequestUpdate,
+    db: Session = Depends(get_db),
+):
+    change = crud.update_change_request(db, change_id, change_update)
+    if not change:
+        raise HTTPException(status_code=404, detail="变更签证不存在")
+    return change
+
+
+@app.post("/change-requests/{change_id}/submit", response_model=schemas.ChangeRequest, summary="提交变更签证进入审批流程")
+def submit_change_request(change_id: int, db: Session = Depends(get_db)):
+    change = crud.submit_change_request(db, change_id)
+    if not change:
+        raise HTTPException(status_code=404, detail="变更签证不存在")
+    return change
+
+
+@app.post("/change-requests/{change_id}/approve", response_model=schemas.ChangeRequest, summary="审批变更签证（按当前审批层级）")
+def approve_change_request(
+    change_id: int,
+    approval: schemas.ChangeRequestApproval,
+    db: Session = Depends(get_db),
+):
+    change = crud.approve_change_request(db, change_id, approval)
+    if not change:
+        raise HTTPException(status_code=404, detail="变更签证不存在")
+    return change
+
+
+@app.get("/projects/{project_id}/change-stats", response_model=schemas.ProjectChangeStats, summary="获取单个工程的变更统计")
+def get_project_change_stats(project_id: int, db: Session = Depends(get_db)):
+    stats = crud.get_project_change_stats(db, project_id)
+    if not stats:
+        raise HTTPException(status_code=404, detail="工程不存在")
+    return stats
+
+
+@app.get("/baseline-logs", response_model=List[schemas.InvestmentBaselineLog], summary="查询投资基线调整台账")
+def list_baseline_logs(
+    project_id: Optional[int] = Query(None, description="工程ID"),
+    skip: int = 0,
+    limit: int = 100,
+    db: Session = Depends(get_db),
+):
+    return crud.get_baseline_logs(db, project_id=project_id, skip=skip, limit=limit)

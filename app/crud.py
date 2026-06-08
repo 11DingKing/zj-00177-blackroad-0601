@@ -7,7 +7,8 @@ import re
 
 from . import models, schemas
 from .models import (
-    ProjectCategory, ProjectStatus, ProcessType, ProcessStatus
+    ProjectCategory, ProjectStatus, ProcessType, ProcessStatus,
+    ChangeType, ChangeStatus, ApprovalLevel
 )
 
 
@@ -767,3 +768,308 @@ def get_statistics(db: Session) -> dict:
         "progress_distribution": progress_distribution,
         "delayed_projects": delayed_projects,
     }
+
+
+def _determine_approval_level(investment_delta: float) -> ApprovalLevel:
+    abs_delta = abs(investment_delta)
+    if abs_delta < 10:
+        return ApprovalLevel.PROJECT_MANAGER
+    elif abs_delta < 50:
+        return ApprovalLevel.DEPARTMENT_HEAD
+    elif abs_delta < 200:
+        return ApprovalLevel.CHIEF_ENGINEER
+    else:
+        return ApprovalLevel.DIRECTOR
+
+
+def _get_approval_level_order(level: ApprovalLevel) -> int:
+    order = {
+        ApprovalLevel.PROJECT_MANAGER: 1,
+        ApprovalLevel.DEPARTMENT_HEAD: 2,
+        ApprovalLevel.CHIEF_ENGINEER: 3,
+        ApprovalLevel.DIRECTOR: 4,
+    }
+    return order.get(level, 0)
+
+
+def _generate_change_no(db: Session, project_id: int, submit_date: date) -> str:
+    year_month = submit_date.strftime("%Y%m")
+    prefix = f"BG{year_month}-{project_id}-"
+    last = db.query(models.ChangeRequest).filter(
+        models.ChangeRequest.change_no.like(f"{prefix}%")
+    ).order_by(models.ChangeRequest.change_no.desc()).first()
+    seq = 1
+    if last:
+        try:
+            seq = int(last.change_no.split("-")[-1]) + 1
+        except (ValueError, IndexError):
+            seq = 1
+    return f"{prefix}{seq:03d}"
+
+
+def create_change_request(
+    db: Session, change: schemas.ChangeRequestCreate
+) -> models.ChangeRequest:
+    project = get_project(db, change.project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="工程不存在")
+
+    required_level = _determine_approval_level(change.investment_delta)
+    change_no = _generate_change_no(db, change.project_id, change.submit_date)
+
+    db_change = models.ChangeRequest(
+        project_id=change.project_id,
+        change_no=change_no,
+        change_type=change.change_type,
+        title=change.title,
+        reason=change.reason,
+        involved_process_types=change.involved_process_types,
+        investment_delta=change.investment_delta,
+        schedule_delta_days=change.schedule_delta_days,
+        originator=change.originator,
+        submit_date=change.submit_date,
+        status=ChangeStatus.DRAFT,
+        required_approval_level=required_level,
+        remark=change.remark,
+    )
+    db.add(db_change)
+    db.commit()
+    db.refresh(db_change)
+    return db_change
+
+
+def get_change_request(db: Session, change_id: int) -> Optional[models.ChangeRequest]:
+    return db.query(models.ChangeRequest).filter(models.ChangeRequest.id == change_id).first()
+
+
+def get_change_requests(
+    db: Session, project_id: Optional[int] = None, status: Optional[ChangeStatus] = None,
+    skip: int = 0, limit: int = 100,
+) -> List[models.ChangeRequest]:
+    query = db.query(models.ChangeRequest)
+    if project_id:
+        query = query.filter(models.ChangeRequest.project_id == project_id)
+    if status:
+        query = query.filter(models.ChangeRequest.status == status)
+    return query.order_by(models.ChangeRequest.created_at.desc()).offset(skip).limit(limit).all()
+
+
+def update_change_request(
+    db: Session, change_id: int, update: schemas.ChangeRequestUpdate
+) -> Optional[models.ChangeRequest]:
+    db_change = get_change_request(db, change_id)
+    if not db_change:
+        return None
+    if db_change.status not in (ChangeStatus.DRAFT, ChangeStatus.REJECTED):
+        raise HTTPException(status_code=400, detail="只有草稿或已驳回状态的变更才能修改")
+
+    update_data = update.model_dump(exclude_unset=True)
+    for key, value in update_data.items():
+        setattr(db_change, key, value)
+
+    if "investment_delta" in update_data:
+        db_change.required_approval_level = _determine_approval_level(db_change.investment_delta)
+
+    db.commit()
+    db.refresh(db_change)
+    return db_change
+
+
+def submit_change_request(
+    db: Session, change_id: int
+) -> Optional[models.ChangeRequest]:
+    db_change = get_change_request(db, change_id)
+    if not db_change:
+        return None
+    if db_change.status != ChangeStatus.DRAFT:
+        raise HTTPException(status_code=400, detail="只有草稿状态的变更才能提交审批")
+
+    db_change.status = ChangeStatus.PENDING
+    db_change.current_approval_level = ApprovalLevel.PROJECT_MANAGER
+
+    db.commit()
+    db.refresh(db_change)
+    return db_change
+
+
+def approve_change_request(
+    db: Session, change_id: int, approval: schemas.ChangeRequestApproval
+) -> Optional[models.ChangeRequest]:
+    db_change = get_change_request(db, change_id)
+    if not db_change:
+        return None
+    if db_change.status not in (ChangeStatus.PENDING, ChangeStatus.APPROVING):
+        raise HTTPException(status_code=400, detail="只有待审批或审批中的变更才能审批")
+
+    current_level = db_change.current_approval_level
+    if not current_level:
+        current_level = ApprovalLevel.PROJECT_MANAGER
+
+    required_order = _get_approval_level_order(db_change.required_approval_level)
+    current_order = _get_approval_level_order(current_level)
+
+    existing_approval = db.query(models.ChangeApproval).filter(
+        and_(
+            models.ChangeApproval.change_request_id == change_id,
+            models.ChangeApproval.approval_level == current_level,
+        )
+    ).first()
+
+    if existing_approval:
+        raise HTTPException(status_code=400, detail=f"{current_level.value}已审批过，不能重复审批")
+
+    db_approval = models.ChangeApproval(
+        change_request_id=change_id,
+        approval_level=current_level,
+        approver=approval.approver,
+        approval_date=date.today(),
+        decision=approval.decision,
+        comment=approval.comment,
+    )
+    db.add(db_approval)
+
+    if not approval.decision:
+        db_change.status = ChangeStatus.REJECTED
+        db.commit()
+        db.refresh(db_change)
+        return db_change
+
+    if current_order >= required_order:
+        _apply_change_and_adjust_baseline(db, db_change)
+        db_change.status = ChangeStatus.APPROVED
+        db_change.current_approval_level = None
+    else:
+        db_change.status = ChangeStatus.APPROVING
+        levels = [ApprovalLevel.PROJECT_MANAGER, ApprovalLevel.DEPARTMENT_HEAD,
+                  ApprovalLevel.CHIEF_ENGINEER, ApprovalLevel.DIRECTOR]
+        for lv in levels:
+            if _get_approval_level_order(lv) > current_order:
+                db_change.current_approval_level = lv
+                break
+
+    db.commit()
+    db.refresh(db_change)
+    return db_change
+
+
+def _apply_change_and_adjust_baseline(db: Session, db_change: models.ChangeRequest):
+    project = get_project(db, db_change.project_id)
+    if not project:
+        return
+
+    old_investment = project.estimated_investment
+    old_plan_end = project.plan_end_date
+
+    new_investment = old_investment + db_change.investment_delta
+    if new_investment < 0:
+        new_investment = 0
+    project.estimated_investment = new_investment
+
+    schedule_delta = db_change.schedule_delta_days
+    if schedule_delta != 0:
+        project.plan_end_date = project.plan_end_date + timedelta(days=schedule_delta)
+        for node in project.process_nodes:
+            if node.status in (ProcessStatus.PENDING, ProcessStatus.DELAYED):
+                node.plan_start_date = node.plan_start_date + timedelta(days=schedule_delta)
+                node.plan_end_date = node.plan_end_date + timedelta(days=schedule_delta)
+
+    baseline_log = models.InvestmentBaselineLog(
+        project_id=project.id,
+        change_request_id=db_change.id,
+        old_estimated_investment=old_investment,
+        new_estimated_investment=project.estimated_investment,
+        old_plan_end_date=old_plan_end,
+        new_plan_end_date=project.plan_end_date,
+        adjustment_reason=f"变更签证[{db_change.change_no}]：{db_change.title}",
+        effective_date=date.today(),
+        operator=db_change.originator,
+    )
+    db.add(baseline_log)
+    db.flush()
+
+
+def get_baseline_logs(
+    db: Session, project_id: Optional[int] = None, skip: int = 0, limit: int = 100,
+) -> List[models.InvestmentBaselineLog]:
+    query = db.query(models.InvestmentBaselineLog)
+    if project_id:
+        query = query.filter(models.InvestmentBaselineLog.project_id == project_id)
+    return query.order_by(models.InvestmentBaselineLog.created_at.desc()).offset(skip).limit(limit).all()
+
+
+def _get_project_original_baseline(
+    db: Session, project_id: int
+) -> Tuple[float, Optional[date]]:
+    first_log = db.query(models.InvestmentBaselineLog).filter(
+        models.InvestmentBaselineLog.project_id == project_id
+    ).order_by(models.InvestmentBaselineLog.created_at.asc()).first()
+
+    project = get_project(db, project_id)
+    if not project:
+        return 0.0, None
+
+    if first_log:
+        return first_log.old_estimated_investment, first_log.old_plan_end_date
+
+    return project.estimated_investment, project.plan_end_date
+
+
+def get_project_change_stats(db: Session, project_id: int) -> Optional[schemas.ProjectChangeStats]:
+    project = get_project(db, project_id)
+    if not project:
+        return None
+
+    all_changes = db.query(models.ChangeRequest).filter(
+        models.ChangeRequest.project_id == project_id
+    ).all()
+
+    approved_changes = [c for c in all_changes if c.status == ChangeStatus.APPROVED]
+
+    total_investment_delta = sum(c.investment_delta for c in approved_changes)
+    total_schedule_delta = sum(c.schedule_delta_days for c in approved_changes)
+
+    original_investment, original_end = _get_project_original_baseline(db, project_id)
+
+    return schemas.ProjectChangeStats(
+        project_id=project.id,
+        project_name=project.name,
+        change_count=len(all_changes),
+        approved_change_count=len(approved_changes),
+        total_investment_delta=round(total_investment_delta, 2),
+        total_schedule_delta_days=total_schedule_delta,
+        original_estimated_investment=original_investment,
+        current_estimated_investment=project.estimated_investment,
+        original_plan_end_date=original_end,
+        current_plan_end_date=project.plan_end_date,
+    )
+
+
+def get_statistics_with_changes(db: Session) -> dict:
+    base_stats = get_statistics(db)
+
+    all_approved_changes = db.query(models.ChangeRequest).filter(
+        models.ChangeRequest.status == ChangeStatus.APPROVED
+    ).all()
+
+    total_change_count = db.query(func.count(models.ChangeRequest.id)).scalar() or 0
+    total_approved_investment_delta = sum(
+        c.investment_delta for c in all_approved_changes
+    )
+    total_approved_schedule_delta = sum(
+        c.schedule_delta_days for c in all_approved_changes
+    )
+
+    projects = db.query(models.Project).all()
+    project_change_stats = []
+    for p in projects:
+        stats = get_project_change_stats(db, p.id)
+        if stats:
+            project_change_stats.append(stats)
+
+    base_stats.update({
+        "total_change_count": total_change_count,
+        "total_approved_investment_delta": round(total_approved_investment_delta, 2),
+        "total_approved_schedule_delta_days": total_approved_schedule_delta,
+        "project_change_stats": project_change_stats,
+    })
+    return base_stats
