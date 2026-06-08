@@ -5,9 +5,13 @@ from typing import List, Optional
 from datetime import date
 
 from .database import engine, SessionLocal, Base, get_db
-from . import models, schemas, crud
+from . import models, schemas
 from .models import ProjectCategory, ProjectStatus, ChangeStatus
 from .sample_data import init_sample_data
+from .services import (
+    ProjectService, ProgressService, TrafficService,
+    ChangeService, StatisticsService,
+)
 
 
 Base.metadata.create_all(bind=engine)
@@ -51,13 +55,13 @@ def create_project(
     project: schemas.ProjectCreate,
     db: Session = Depends(get_db),
 ):
+    service = ProjectService(db)
     if not project.process_nodes:
-        default_nodes = crud.generate_default_process_nodes(
+        default_nodes = service.generate_default_process_nodes(
             project.plan_start_date, project.plan_end_date
         )
         project.process_nodes = default_nodes
-
-    return crud.create_project(db, project)
+    return service.create_project(project)
 
 
 @app.get("/projects", response_model=List[schemas.Project], summary="查询工程列表")
@@ -68,12 +72,14 @@ def list_projects(
     limit: int = 100,
     db: Session = Depends(get_db),
 ):
-    return crud.get_projects(db, category=category, status=status, skip=skip, limit=limit)
+    service = ProjectService(db)
+    return service.get_projects(category=category, status=status, skip=skip, limit=limit)
 
 
 @app.get("/projects/{project_id}", response_model=schemas.ProjectWithDetails, summary="获取工程详情")
 def get_project(project_id: int, db: Session = Depends(get_db)):
-    project = crud.get_project(db, project_id)
+    service = ProjectService(db)
+    project = service.get_project(project_id)
     if not project:
         raise HTTPException(status_code=404, detail="工程不存在")
     return project
@@ -85,7 +91,8 @@ def update_project(
     project_update: schemas.ProjectUpdate,
     db: Session = Depends(get_db),
 ):
-    project = crud.update_project(db, project_id, project_update)
+    service = ProjectService(db)
+    project = service.update_project(project_id, project_update)
     if not project:
         raise HTTPException(status_code=404, detail="工程不存在")
     return project
@@ -93,7 +100,8 @@ def update_project(
 
 @app.delete("/projects/{project_id}", summary="删除工程档案")
 def delete_project(project_id: int, db: Session = Depends(get_db)):
-    success = crud.delete_project(db, project_id)
+    service = ProjectService(db)
+    success = service.delete_project(project_id)
     if not success:
         raise HTTPException(status_code=404, detail="工程不存在")
     return {"message": "删除成功"}
@@ -105,10 +113,11 @@ def delete_project(project_id: int, db: Session = Depends(get_db)):
     summary="获取工程工序节点",
 )
 def list_process_nodes(project_id: int, db: Session = Depends(get_db)):
-    project = crud.get_project(db, project_id)
-    if not project:
+    service = ProjectService(db)
+    nodes = service.get_process_nodes(project_id)
+    if nodes is None:
         raise HTTPException(status_code=404, detail="工程不存在")
-    return crud.get_process_nodes(db, project_id)
+    return nodes
 
 
 @app.put(
@@ -121,7 +130,8 @@ def update_process_node(
     node_update: schemas.ProcessNodeUpdate,
     db: Session = Depends(get_db),
 ):
-    node = crud.update_process_node(db, node_id, node_update)
+    service = ProjectService(db)
+    node = service.update_process_node(node_id, node_update)
     if not node:
         raise HTTPException(status_code=404, detail="工序节点不存在")
     return node
@@ -136,7 +146,8 @@ def create_progress_report(
     report: schemas.ProgressReportCreate,
     db: Session = Depends(get_db),
 ):
-    return crud.create_progress_report(db, report)
+    service = ProgressService(db)
+    return service.create_progress_report(report)
 
 
 @app.get(
@@ -150,7 +161,8 @@ def list_progress_reports(
     limit: int = 100,
     db: Session = Depends(get_db),
 ):
-    return crud.get_progress_reports(db, project_id=project_id, skip=skip, limit=limit)
+    service = ProgressService(db)
+    return service.get_progress_reports(project_id=project_id, skip=skip, limit=limit)
 
 
 @app.post(
@@ -162,7 +174,8 @@ def create_traffic_control(
     control: schemas.TrafficControlCreate,
     db: Session = Depends(get_db),
 ):
-    return crud.create_traffic_control(db, control)
+    service = TrafficService(db)
+    return service.create_traffic_control(control)
 
 
 @app.get(
@@ -177,8 +190,9 @@ def list_traffic_controls(
     limit: int = 100,
     db: Session = Depends(get_db),
 ):
-    return crud.get_traffic_controls(
-        db, project_id=project_id, is_active=is_active, skip=skip, limit=limit
+    service = TrafficService(db)
+    return service.get_traffic_controls(
+        project_id=project_id, is_active=is_active, skip=skip, limit=limit
     )
 
 
@@ -192,7 +206,8 @@ def update_traffic_control(
     control_update: schemas.TrafficControlUpdate,
     db: Session = Depends(get_db),
 ):
-    control = crud.update_traffic_control(db, control_id, control_update)
+    service = TrafficService(db)
+    control = service.update_traffic_control(control_id, control_update)
     if not control:
         raise HTTPException(status_code=404, detail="通行管制记录不存在")
     return control
@@ -200,7 +215,8 @@ def update_traffic_control(
 
 @app.delete("/traffic-controls/{control_id}", summary="删除通行管制")
 def delete_traffic_control(control_id: int, db: Session = Depends(get_db)):
-    success = crud.delete_traffic_control(db, control_id)
+    service = TrafficService(db)
+    success = service.delete_traffic_control(control_id)
     if not success:
         raise HTTPException(status_code=404, detail="通行管制记录不存在")
     return {"message": "删除成功"}
@@ -208,7 +224,8 @@ def delete_traffic_control(control_id: int, db: Session = Depends(get_db)):
 
 @app.get("/statistics", summary="统计分析数据（含变更调概统计）")
 def get_statistics(db: Session = Depends(get_db)):
-    stats = crud.get_statistics_with_changes(db)
+    service = StatisticsService(db)
+    stats = service.get_statistics_with_changes()
 
     delayed_projects_schemas = [
         schemas.Project.model_validate(p) for p in stats["delayed_projects"]
@@ -237,7 +254,8 @@ def create_change_request(
     change: schemas.ChangeRequestCreate,
     db: Session = Depends(get_db),
 ):
-    return crud.create_change_request(db, change)
+    service = ChangeService(db)
+    return service.create_change_request(change)
 
 
 @app.get("/change-requests", response_model=List[schemas.ChangeRequest], summary="查询变更签证列表")
@@ -248,12 +266,14 @@ def list_change_requests(
     limit: int = 100,
     db: Session = Depends(get_db),
 ):
-    return crud.get_change_requests(db, project_id=project_id, status=status, skip=skip, limit=limit)
+    service = ChangeService(db)
+    return service.get_change_requests(project_id=project_id, status=status, skip=skip, limit=limit)
 
 
 @app.get("/change-requests/{change_id}", response_model=schemas.ChangeRequest, summary="获取变更签证详情")
 def get_change_request(change_id: int, db: Session = Depends(get_db)):
-    change = crud.get_change_request(db, change_id)
+    service = ChangeService(db)
+    change = service.get_change_request(change_id)
     if not change:
         raise HTTPException(status_code=404, detail="变更签证不存在")
     return change
@@ -265,7 +285,8 @@ def update_change_request(
     change_update: schemas.ChangeRequestUpdate,
     db: Session = Depends(get_db),
 ):
-    change = crud.update_change_request(db, change_id, change_update)
+    service = ChangeService(db)
+    change = service.update_change_request(change_id, change_update)
     if not change:
         raise HTTPException(status_code=404, detail="变更签证不存在")
     return change
@@ -273,7 +294,8 @@ def update_change_request(
 
 @app.post("/change-requests/{change_id}/submit", response_model=schemas.ChangeRequest, summary="提交变更签证进入审批流程")
 def submit_change_request(change_id: int, db: Session = Depends(get_db)):
-    change = crud.submit_change_request(db, change_id)
+    service = ChangeService(db)
+    change = service.submit_change_request(change_id)
     if not change:
         raise HTTPException(status_code=404, detail="变更签证不存在")
     return change
@@ -285,7 +307,8 @@ def approve_change_request(
     approval: schemas.ChangeRequestApproval,
     db: Session = Depends(get_db),
 ):
-    change = crud.approve_change_request(db, change_id, approval)
+    service = ChangeService(db)
+    change = service.approve_change_request(change_id, approval)
     if not change:
         raise HTTPException(status_code=404, detail="变更签证不存在")
     return change
@@ -293,7 +316,8 @@ def approve_change_request(
 
 @app.get("/projects/{project_id}/change-stats", response_model=schemas.ProjectChangeStats, summary="获取单个工程的变更统计")
 def get_project_change_stats(project_id: int, db: Session = Depends(get_db)):
-    stats = crud.get_project_change_stats(db, project_id)
+    service = ChangeService(db)
+    stats = service.get_project_change_stats(project_id)
     if not stats:
         raise HTTPException(status_code=404, detail="工程不存在")
     return stats
@@ -306,4 +330,5 @@ def list_baseline_logs(
     limit: int = 100,
     db: Session = Depends(get_db),
 ):
-    return crud.get_baseline_logs(db, project_id=project_id, skip=skip, limit=limit)
+    service = ChangeService(db)
+    return service.get_baseline_logs(project_id=project_id, skip=skip, limit=limit)
