@@ -256,6 +256,13 @@ def _recalculate_process_status(db: Session, project_id: int):
 
         if all_completed:
             project.status = ProjectStatus.COMPLETED
+            if not project.actual_end_date:
+                completed_dates = [
+                    n.actual_end_date for n in all_nodes
+                    if n.actual_end_date is not None
+                ]
+                if completed_dates:
+                    project.actual_end_date = max(completed_dates)
         elif any_delayed:
             project.status = ProjectStatus.DELAYED
         elif any_in_progress or any(n.status != ProcessStatus.PENDING for n in all_nodes):
@@ -701,8 +708,17 @@ def get_statistics(db: Session) -> dict:
         ).scalar()
         project_counts_by_category[cat.value] = count
 
-    total_investment = db.query(func.sum(models.Project.estimated_investment)).scalar() or 0.0
-    total_used_investment = db.query(func.sum(models.Project.used_investment)).scalar() or 0.0
+    # ========== 修复1：总投资执行率 ==========
+    # 只统计已开工工程（在建+拖期+已完），排除未开工工程
+    started_projects = db.query(models.Project).filter(
+        models.Project.status.in_([
+            ProjectStatus.IN_PROGRESS,
+            ProjectStatus.DELAYED,
+            ProjectStatus.COMPLETED
+        ])
+    ).all()
+    total_investment = sum(p.estimated_investment for p in started_projects) or 0.0
+    total_used_investment = sum(p.used_investment for p in started_projects) or 0.0
     investment_execution_rate = (
         (total_used_investment / total_investment * 100) if total_investment > 0 else 0.0
     )
@@ -712,21 +728,60 @@ def get_statistics(db: Session) -> dict:
         models.Project.status == ProjectStatus.COMPLETED
     ).scalar() or 0
 
-    completed_query = db.query(models.Project).filter(
-        models.Project.status == ProjectStatus.COMPLETED
-    ).all()
+    # ========== 修复2：按期完工率 ==========
+    # 分母：所有"已到计划完工日"的工程（已完工 + 已过计划完工日但未完工的拖期工程）
+    # 排除：还在施工且未到计划完工日的工程、未开工工程
+    all_projects = db.query(models.Project).all()
+    evaluable_for_completion = []
+    for p in all_projects:
+        if p.status == ProjectStatus.COMPLETED:
+            evaluable_for_completion.append(p)
+        elif p.status in (ProjectStatus.IN_PROGRESS, ProjectStatus.DELAYED):
+            if p.plan_end_date and today > p.plan_end_date:
+                evaluable_for_completion.append(p)
+
     on_time_count = 0
-    for p in completed_query:
-        if p.actual_end_date and p.plan_end_date:
-            if p.actual_end_date <= p.plan_end_date:
-                on_time_count += 1
+    for p in evaluable_for_completion:
+        if p.status == ProjectStatus.COMPLETED:
+            actual_end = p.actual_end_date
+            if not actual_end:
+                nodes = db.query(models.ProcessNode).filter(
+                    models.ProcessNode.project_id == p.id
+                ).all()
+                completed_dates = [
+                    n.actual_end_date for n in nodes
+                    if n.actual_end_date is not None
+                ]
+                if completed_dates:
+                    actual_end = max(completed_dates)
+
+            if actual_end and p.plan_end_date:
+                if actual_end <= p.plan_end_date:
+                    on_time_count += 1
     on_time_completion_rate = (
-        (on_time_count / completed_projects * 100) if completed_projects > 0 else 0.0
+        (on_time_count / len(evaluable_for_completion) * 100)
+        if len(evaluable_for_completion) > 0 else 0.0
     )
 
-    in_progress_projects = db.query(models.Project).filter(
+    # ========== 修复3：在建工程进度分布 ==========
+    # 严格排除已竣工验收（所有节点完成）的工程，仅保留真正在建的
+    in_progress_candidates = db.query(models.Project).filter(
         models.Project.status.in_([ProjectStatus.IN_PROGRESS, ProjectStatus.DELAYED])
     ).all()
+
+    in_progress_projects = []
+    for p in in_progress_candidates:
+        nodes = db.query(models.ProcessNode).filter(
+            models.ProcessNode.project_id == p.id
+        ).all()
+        all_nodes_completed = all(n.status == ProcessStatus.COMPLETED for n in nodes)
+        has_acceptance_completed = any(
+            n.process_type == ProcessType.FINAL_ACCEPTANCE
+            and n.status == ProcessStatus.COMPLETED
+            for n in nodes
+        )
+        if not all_nodes_completed and not has_acceptance_completed:
+            in_progress_projects.append(p)
 
     progress_distribution = {
         ProcessType.SUBGRADE.value: 0,
@@ -740,21 +795,92 @@ def get_statistics(db: Session) -> dict:
             models.ProcessNode.project_id == project.id
         ).order_by(models.ProcessNode.order_index).all()
 
+        # 找当前节点：最后一个已完成节点之后的第一个非COMPLETED节点
         current_node = None
-        for node in nodes:
-            if node.status in (ProcessStatus.IN_PROGRESS, ProcessStatus.DELAYED):
+        last_completed_index = -1
+        for i, node in enumerate(nodes):
+            if node.status == ProcessStatus.COMPLETED:
+                last_completed_index = i
+
+        for i, node in enumerate(nodes):
+            if i > last_completed_index and node.status != ProcessStatus.COMPLETED:
                 current_node = node
                 break
-            elif node.status == ProcessStatus.PENDING:
-                current_node = node
-                break
+
+        if not current_node:
+            for node in nodes:
+                if node.status in (ProcessStatus.IN_PROGRESS, ProcessStatus.DELAYED):
+                    current_node = node
+                    break
+            if not current_node:
+                for node in nodes:
+                    if node.status == ProcessStatus.PENDING:
+                        current_node = node
+                        break
 
         if current_node:
             progress_distribution[current_node.process_type.value] += 1
 
-    delayed_projects = db.query(models.Project).filter(
+    # ========== 修复4：拖期清单 ==========
+    # 除了 status==DELAYED 的工程，还要包含：
+    # - IN_PROGRESS 但已过项目计划完工日的工程
+    # - 因前序节点拖期导致后续节点计划被被动顺延、实际已滞后的工程
+    delayed_projects = []
+    seen_ids = set()
+
+    status_delayed = db.query(models.Project).filter(
         models.Project.status == ProjectStatus.DELAYED
     ).all()
+    for p in status_delayed:
+        if p.id not in seen_ids:
+            delayed_projects.append(p)
+            seen_ids.add(p.id)
+
+    all_in_progress = db.query(models.Project).filter(
+        models.Project.status.in_([ProjectStatus.IN_PROGRESS, ProjectStatus.DELAYED])
+    ).all()
+
+    for p in all_in_progress:
+        if p.id in seen_ids:
+            continue
+
+        should_flag = False
+
+        if p.plan_end_date and today > p.plan_end_date:
+            should_flag = True
+
+        if not should_flag:
+            nodes = db.query(models.ProcessNode).filter(
+                models.ProcessNode.project_id == p.id
+            ).order_by(models.ProcessNode.order_index).all()
+
+            cumulative_delay_from_prior = 0
+            for node in nodes:
+                if node.status == ProcessStatus.COMPLETED:
+                    if node.actual_end_date and node.plan_end_date:
+                        if node.actual_end_date > node.plan_end_date:
+                            cumulative_delay_from_prior += (
+                                node.actual_end_date - node.plan_end_date
+                            ).days
+                else:
+                    if cumulative_delay_from_prior > 0:
+                        baseline_log = db.query(models.InvestmentBaselineLog).filter(
+                            models.InvestmentBaselineLog.project_id == p.id
+                        ).order_by(models.InvestmentBaselineLog.created_at.asc()).first()
+
+                        original_plan_end = baseline_log.old_plan_end_date if baseline_log else p.plan_end_date
+
+                        effective_plan_end = node.plan_end_date
+                        if original_plan_end and effective_plan_end:
+                            adjusted_original = original_plan_end
+                            if today > adjusted_original:
+                                should_flag = True
+                                break
+                    break
+
+        if should_flag:
+            delayed_projects.append(p)
+            seen_ids.add(p.id)
 
     return {
         "project_counts_by_category": project_counts_by_category,
